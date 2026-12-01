@@ -89,7 +89,7 @@ if (os.exec) {
     if (os.platform === 'win32') // 'start' is a cmd.exe builtin, not an executable
         os.exec(['cmd', '/c', 'start', '', url], { block: false });
     else {
-        const openCmd = { linux: 'xdg-open', darwin: 'open' }[os.platform];
+        const openCmd = os.platform === 'linux' ? 'xdg-open' : os.platform === 'darwin' ? 'open' : undefined;
         if (openCmd) os.exec([openCmd, url], { block: false });
     }
 }
@@ -106,7 +106,7 @@ for (;;) {
         if (closing)
             break;
         // transient failure (e.g. out of file descriptors): retry shortly
-        console.log('accept failed:', std.strerror(-e));
+        console.log('accept failed:', typeof e === 'number' ? std.strerror(-e) : e);
         await os.sleepAsync(100);
         continue;
     }

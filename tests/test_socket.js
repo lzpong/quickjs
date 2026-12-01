@@ -83,6 +83,12 @@ function test_errno() {
         assert(std.Error.EWOULDBLOCK, std.Error.WSAEWOULDBLOCK);
     }
     assert(typeof os.AF_UNIX, "number");
+
+    /* std.strerror explains the socket errors too (Winsock values on Windows) */
+    const text = std.strerror(std.Error.ECONNREFUSED);
+    assert(typeof text, "string");
+    assert(text.length > 0, true, "strerror returned nothing");
+    assert(text !== "Unknown error", true, "strerror does not know " + std.Error.ECONNREFUSED);
 }
 
 function test_gethostname() {
@@ -215,6 +221,10 @@ async function test_tcp() {
         const errBuf = new ArrayBuffer(4);
         assert(os.getsockopt(client, os.SO_ERROR, errBuf), 4);
         assert(new Uint32Array(errBuf)[0], 0);
+
+        /* connecting again resolves 0 at once: the stack reports EISCONN on
+           an already connected socket */
+        assert(await os.connect(client, { family: os.AF_INET, addr: "127.0.0.1", port: sa.port }), 0);
 
         /* request / response */
         const msg = strToBuf("ping-pong");
@@ -407,6 +417,31 @@ async function test_msg_oob() {
             const ib = new ArrayBuffer(2);
             assert(await os.recv(s, ib, 2), 2);
             assert(bufToStr(ib, 2), "BC");
+
+            /* in-band data wakes an OOB recv although it cannot read it: an
+               in-band recv queued after it must still be served */
+            const ob2 = new ArrayBuffer(1);
+            const oobP = rejection(os.recv(s, ob2, 1, 0, os.MSG_OOB));
+            assert(await os.send(c, strToBuf("D"), 1), 1);
+            const inbandP = os.recv(s, new ArrayBuffer(1), 1);
+            /* a second byte, in case the stack delivered "D" to the OOB recv */
+            assert(await os.send(c, strToBuf("F"), 1), 1);
+            assert(await inbandP, 1);
+
+            if (os.platform === "linux") {
+                /* urgent data sent afterwards completes the pending recv */
+                assert(await os.send(c, strToBuf("E"), 1, 0, os.MSG_OOB), 1);
+                assert(await oobP, null);
+                assert(bufToStr(ob2, 1), "E");
+                assert(await os.recv(s, new ArrayBuffer(1), 1), 1); /* "F" */
+
+                /* end of stream completes a pending OOB recv with 0, like an
+                   in-band recv */
+                const eofP = os.recv(s, new ArrayBuffer(1), 1, 0, os.MSG_OOB);
+                os.close(c);
+                c = -1;
+                assert(await eofP, 0);
+            }
         }
     } finally {
         if (c >= 0) os.close(c);
@@ -532,6 +567,11 @@ async function test_args() {
         /* buffers must be ArrayBuffer, not a TypedArray view */
         assertThrows(TypeError, () => os.recv(a, new Uint8Array(8), 8));
 
+        /* sockopt buffers must be non-empty ArrayBuffers */
+        assert(os.getsockopt(a, os.SO_TYPE, new ArrayBuffer(0)), -errno("EINVAL"));
+        assert(os.setsockopt(a, os.SO_REUSEADDR, new ArrayBuffer(0)), -errno("EINVAL"));
+        assertThrows(TypeError, () => os.getsockopt(a, os.SO_TYPE, new Uint8Array(4)));
+
         /* offset and offset+length must lie inside the buffer */
         assertThrows(RangeError, () => os.send(a, buf, 9));
         assertThrows(RangeError, () => os.send(a, buf, 5, 4));
@@ -614,6 +654,7 @@ async function test_buffer_lifetime() {
 }
 
 async function main() {
+    /** @type {[string, () => void | Promise<void>][]} */
     const tests = [
         ["inet", test_inet],
         ["errno", test_errno],
@@ -643,7 +684,14 @@ main().then(() => {
     os.clearTimeout(watchdog);
     /* all sockets closed and no pending ops: the loop drains and exits 0 */
 }, (e) => {
-    console.log("FAIL: test_socket.js:", e?.message);
+    if (typeof e === "number") {
+        /* a numeric rejection is a negative errno: report name, value and
+           text (the std.Error members are not enumerable) */
+        const errname = Object.getOwnPropertyNames(std.Error).find(k => std.Error[k] === -e);
+        console.log("FAIL: test_socket.js:", errname, e, std.strerror(-e));
+    } else {
+        console.log("FAIL: test_socket.js:", e?.message);
+    }
     if (e && e.stack)
         console.log(e.stack);
     std.exit(1);

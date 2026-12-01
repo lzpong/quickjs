@@ -216,7 +216,13 @@ declare module "os" {
 	export const SHUT_RDWR: SocketShutOpt;
 	/* recv/send flags */
 	export const MSG_PEEK: MsgFlags;
-	/** Reading out-of-band data is POSIX-only: Windows has no POLLPRI in WSAPoll, so MSG_OOB recv is rejected with `-EOPNOTSUPP` there (send with MSG_OOB works). */
+	/**
+	 * Reading out-of-band data is POSIX-only: Windows has no POLLPRI in WSAPoll,
+	 * so MSG_OOB recv is rejected with `-EOPNOTSUPP` there (send with MSG_OOB works).
+	 * An OOB recv stays pending until urgent data can be read: in-band data does
+	 * not satisfy it (urgent data arriving meanwhile is read within about 20 ms),
+	 * end of stream resolves it with 0, a hang-up or socket error rejects it.
+	 */
 	export const MSG_OOB: MsgFlags;
 	/** Ignored on Windows: non-blocking Winsock sockets reject it. */
 	export const MSG_WAITALL: MsgFlags;
@@ -295,7 +301,12 @@ declare module "os" {
 	export function readlink(path: string): [linkTarget: string, code: Success | Errno];
 	/** List directory entries */
 	export function readdir(dirPath: string): [dirFilenames: string[], code: Success | Errno];
-	/** Set the single `func` read handler to be called each time data can be read from `fd`. */
+	/**
+	 * Set the single `func` read handler to be called each time data can be read from `fd`.
+	 * The handler should read until `os.read()` returns `-EAGAIN`. At end of stream
+	 * `os.read()` returns 0 and the handler keeps being called until it is removed,
+	 * so remove it there.
+	 */
 	export function setReadHandler(fd: FileDescriptor, func: Callback): void;
 	/** Remove the read handler for `fd`. */
 	export function setReadHandler(fd: FileDescriptor, func: null): void;

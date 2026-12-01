@@ -22,6 +22,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  * THE SOFTWARE.
  */
+
 /* enable the socket API of the 'os' module (os.socket .. os.socketpair).
    It relies on Winsock or POSIX sockets. Build with -DUSE_NETWORK=0 to leave
    the socket API out; the event loop is unaffected. */
@@ -46,10 +47,9 @@
 #include <dirent.h>
 #if defined(_WIN32)
 /* winsock2.h must precede windows.h; WSAPoll needs Vista+.
-   The Windows event loop runs on WSAPoll with socket based wakers (it
-   replaced CreateEvent + WaitForMultipleObjects, whose 64 handle limit
-   cannot wait on sockets), so Winsock is required even with USE_NETWORK=0:
-   this header cannot be guarded by it. */
+   The Windows event loop waits on sockets only (WSAPoll) and its wakers are
+   sockets too, so Winsock is required even with USE_NETWORK=0: this header
+   is not guarded by it. */
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0600
 #endif
@@ -123,6 +123,7 @@ typedef WSAPOLLFD js_pollfd;
 #define JS_WAKER_READ_FD(w) ((intptr_t)(w).read_sock)
 #define JS_EAGAIN WSAEWOULDBLOCK
 #define JS_EALREADY WSAEALREADY
+#define JS_EISCONN WSAEISCONN
 #define JS_EOPNOTSUPP WSAEOPNOTSUPP
 #define JS_SOCK_INPROGRESS(err) ((err) == -WSAEWOULDBLOCK || (err) == -WSAEINPROGRESS)
 #define JS_SOCK_WOULDBLOCK(err) ((err) == -WSAEWOULDBLOCK)
@@ -133,6 +134,7 @@ typedef struct pollfd js_pollfd;
 #define JS_WAKER_READ_FD(w) ((intptr_t)(w).read_fd)
 #define JS_EAGAIN EAGAIN
 #define JS_EALREADY EALREADY
+#define JS_EISCONN EISCONN
 #define JS_EOPNOTSUPP EOPNOTSUPP
 #define JS_SOCK_INPROGRESS(err) ((err) == -EINPROGRESS || (err) == -EAGAIN || \
                                  (err) == -EWOULDBLOCK)
@@ -165,6 +167,8 @@ typedef struct {
     MagicSocket magic;
     int poll_fd_index; /* temporary use in js_os_poll() */
     int flags; /* MSG_* for recv/send/recvfrom/sendto */
+    int revents; /* last poll result of the socket, set before dispatch; used by OOB recvs */
+    int64_t oob_retry; /* OOB recv: until this time in ms data readiness is not polled */
     uint64_t length;
     size_t offset;
     JSValue bufval;
@@ -204,9 +208,8 @@ typedef struct {
 
 typedef struct JSWaker {
 #ifdef _WIN32
-    /* loopback socketpair waited on by WSAPoll: the Windows event loop
-       polls sockets only, so the waker cannot use a kernel event handle
-       (CreateEvent) anymore */
+    /* loopback socketpair: WSAPoll only waits on sockets, so the waker
+       cannot be a kernel event handle */
     SOCKET read_sock;
     SOCKET write_sock;
 #else
@@ -333,8 +336,9 @@ static BOOL my_isdigit(int c)
 
 #if USE_NETWORK
 /* Convert a JS {family?, addr, port} object to a sockaddr_storage. When
-   .family is omitted it is taken from getsockname(sockfd), defaulting to
-   AF_INET. Returns 0 on success, -1 on error (a JS exception is pending). */
+   .family is omitted it is taken from getsockname(sockfd); without a socket
+   (sockfd < 0) it is taken from the address text (':' means AF_INET6). Returns
+   0 on success, -1 on error (a JS exception is pending). */
 static int JS_ToSockaddrStruct(JSContext *ctx, JSValue addr,
     struct sockaddr_storage *sockaddr, intptr_t sockfd)
 {
@@ -360,6 +364,7 @@ static int JS_ToSockaddrStruct(JSContext *ctx, JSValue addr,
     if (JS_IsUndefined(val)) {
         struct sockaddr_storage saddr;
         socklen_t len = sizeof(saddr);
+        memset(&saddr, 0, sizeof(saddr));
         if (sockfd >= 0 && getsockname(JS_SOCK(sockfd), (struct sockaddr *)&saddr, &len) == 0) {
             family = saddr.ss_family;
         } else {
@@ -1292,6 +1297,22 @@ static JSValue js_std_strerror(JSContext *ctx, JSValueConst this_val,
     int err;
     if (JS_ToInt32(ctx, &err, argv[0]))
         return JS_EXCEPTION;
+#if defined(_WIN32) && USE_NETWORK
+    /* the socket API reports Winsock values, which the CRT does not know */
+    if (err >= WSABASEERR) {
+        wchar_t wbuf[256];
+        char buf[countof(wbuf) * 3]; /* worst case UTF-8 expansion */
+        int n;
+        DWORD len = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                                   NULL, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+                                   wbuf, countof(wbuf), NULL);
+        while (len > 0 && (wbuf[len - 1] == '\n' || wbuf[len - 1] == '\r' || wbuf[len - 1] == ' '))
+            len--;
+        n = len > 0 ? WideCharToMultiByte(CP_UTF8, 0, wbuf, len, buf, sizeof(buf), NULL, NULL) : 0;
+        if (n > 0)
+            return JS_NewStringLen(ctx, buf, n);
+    }
+#endif
     return JS_NewString(ctx, strerror(err));
 }
 
@@ -3040,6 +3061,19 @@ static int handle_posted_message(JSRuntime *rt, JSContext *ctx,
 #endif /* !USE_WORKER */
 
 #if USE_NETWORK
+#ifndef _WIN32
+/* recv()/recvfrom() waiting for urgent data */
+static BOOL js_sock_oob_recv(JSOSSockHandler *sh)
+{
+    return (sh->magic == MAGIC_SOCKET_RECV || sh->magic == MAGIC_SOCKET_RECVFROM) &&
+           (sh->flags & MSG_OOB);
+}
+
+/* ms an OOB recv waits before its socket is polled for data again after it
+   was woken without urgent data to read */
+#define JS_SOCK_OOB_RETRY_MS 20
+#endif
+
 /* Dispatch one ready pending socket operation. js_os_poll() calls this when
    the operation's pollfd reports readiness for its magic (or an error flag).
    Shared by POSIX poll() and Win WSAPoll(). */
@@ -3127,6 +3161,32 @@ static void handle_socket_message(JSContext *ctx, JSOSSockHandler *sh)
         }
     }
 
+#ifndef _WIN32
+    if (js_sock_oob_recv(sh) && (JS_SOCK_WOULDBLOCK(err) || err == -EINVAL)) {
+        /* No urgent data (EINVAL: some stacks report "no out-of-band data"
+           that way). Hang-up and error flags and end of stream are
+           level-triggered, so they settle the operation like an in-band recv;
+           in-band data alone leaves it pending without polling the socket for
+           data until the retry delay is over, otherwise it would be
+           dispatched again on every poll round. */
+        int soerr = 0;
+        socklen_t soerr_len = sizeof(soerr);
+        char c;
+        if (sh->revents & POLLNVAL) {
+            err = -EBADF;
+        } else if (sh->revents & (POLLERR | POLLHUP)) {
+            if (getsockopt(JS_SOCK(sh->sockfd), SOL_SOCKET, SO_ERROR,
+                           (char *)&soerr, &soerr_len) != 0)
+                soerr = 0;
+            err = soerr ? -(intptr_t)soerr : 0;
+        } else if (recv(JS_SOCK(sh->sockfd), &c, 1, MSG_PEEK) == 0) {
+            err = 0; /* end of stream */
+        } else {
+            sh->oob_retry = get_time_ms() + JS_SOCK_OOB_RETRY_MS;
+            return;
+        }
+    }
+#endif
     /* spurious readiness: keep the operation pending for the next poll */
     if (JS_SOCK_WOULDBLOCK(err))
         return;
@@ -3225,7 +3285,14 @@ static int js_sock_poll_events(JSOSSockHandler *sh)
 #if defined(_WIN32)
         return POLLIN;
 #else
-        return (sh->flags & MSG_OOB) ? (POLLIN | POLLPRI) : POLLIN;
+        if (!js_sock_oob_recv(sh))
+            return POLLIN;
+        /* In-band data and end of stream are reported as POLLIN although an
+           OOB recv cannot read them. Once woken that way the operation is not
+           polled for data until its retry delay is over (see
+           handle_socket_message), so the wake-up does not repeat on every
+           poll round; errors and hang-ups are always reported. */
+        return (sh->oob_retry > get_time_ms()) ? 0 : (POLLIN | POLLPRI);
 #endif
     }
 }
@@ -3235,6 +3302,27 @@ static BOOL js_net_pending(JSThreadState *ts)
 {
     return !list_empty(&ts->os_sock_handlers) || ts->resolver.outstanding != 0;
 }
+
+#ifndef _WIN32
+/* time in ms (>= 0, -1 if none) until a pending operation has to be polled
+   again: an OOB recv waiting out its retry delay gets data readiness back
+   when it ends */
+static int64_t js_net_poll_delay(JSThreadState *ts)
+{
+    int64_t delay = -1, now;
+    struct list_head *el;
+    if (list_empty(&ts->os_sock_handlers))
+        return -1;
+    now = get_time_ms();
+    list_for_each(el, &ts->os_sock_handlers) {
+        JSOSSockHandler *sh = list_entry(el, JSOSSockHandler, link);
+        if (js_sock_oob_recv(sh) && sh->oob_retry > now &&
+            (delay < 0 || sh->oob_retry - now < delay))
+            delay = sh->oob_retry - now;
+    }
+    return delay;
+}
+#endif
 
 /* add the pending socket operations and the resolver waker to the poll set.
    Returns -1 on memory shortage */
@@ -3265,6 +3353,7 @@ static BOOL js_net_poll_dispatch(JSContext *ctx, JSThreadState *ts)
         JSOSSockHandler *sh = list_entry(el, JSOSSockHandler, link);
         int re = ts->poll_fds[sh->poll_fd_index].revents;
         if (re & (js_sock_poll_events(sh) | POLLERR | POLLHUP | POLLNVAL)) {
+            sh->revents = re;
             handle_socket_message(ctx, sh);
             return TRUE;
         }
@@ -3431,9 +3520,9 @@ static void js_stdin_stop(JSThreadState *ts)
 
 /* Windows event loop, driven by WSAPoll: every descriptor (sockets, the
    socket based wakers, worker ports, the resolver and stdin waker) is a
-   pollfd. It replaced CreateEvent + WaitForMultipleObjects, which cannot
-   wait on sockets (64 kernel handle limit), so Winsock backs the loop even
-   with USE_NETWORK=0; ws2_32 is linked unconditionally. */
+   pollfd. WaitForMultipleObjects cannot wait on sockets (and is limited to
+   64 kernel handles), so Winsock backs the loop even with USE_NETWORK=0 and
+   ws2_32 is linked unconditionally. */
 static int js_os_poll(JSContext *ctx)
 {
     JSRuntime *rt = JS_GetRuntime(ctx);
@@ -3524,8 +3613,8 @@ static int js_os_poll(JSContext *ctx)
     nfds = WSAPoll(ts->poll_fds, nfds, min_delay);
     if (nfds == SOCKET_ERROR) {
         /* a stale handle makes the whole call fail (WSAENOTSOCK...): report
-           once, back off briefly and retry, the set is rebuilt every round.
-           Anti regression, currently unreachable */
+           once, back off briefly and retry; the set is rebuilt every round.
+           Not expected to happen: every handle in the set is registered */
         static BOOL poll_error_reported;
         if (!poll_error_reported) {
             poll_error_reported = TRUE;
@@ -3633,6 +3722,13 @@ static int js_os_poll(JSContext *ctx)
             }
         }
     }
+
+#if USE_NETWORK
+    /* wake up when the retry delay of an OOB recv ends */
+    delay = js_net_poll_delay(ts);
+    if (delay >= 0 && delay < min_delay)
+        min_delay = delay;
+#endif
 
     nfds = 0;
     list_for_each(el, &ts->os_rw_handlers) {
@@ -5481,7 +5577,7 @@ static JSValue js_os_connect_accept(JSContext *ctx, JSValueConst this_val,
         err = js_get_sockerrno(-1);
         if (err == -EINTR)
             continue; /* interrupted by a signal: retry the connect */
-        if (err == -EISCONN)
+        if (err == -JS_EISCONN)
             break; /* a connect() started earlier completed meanwhile */
         /* EALREADY: a connect() is already in progress on this socket:
            wait for writability like the regular in-progress case */

@@ -96,7 +96,11 @@ declare module "std" {
 	export function urlGet(url: string): string | null;
 	/** Load a file and return its contents as a string (or null on error). */
 	export function loadFile(filename: string): string | null;
-	/** Return the error message for an errno value. */
+	/**
+	 * Return the error message for an errno value. On Windows the Winsock values
+	 * carried by the socket errors (`std.Error.ECONNREFUSED`, ...) are translated
+	 * too when the socket API is built in.
+	 */
 	export function strerror(errno: number): string;
 	/** Parse extended JSON. */
 	export function parseExtJSON(str: string): any;
